@@ -76,3 +76,7 @@ bash <(curl -sL https://raw.githubusercontent.com/Openlife1024/vpsprobe/main/vps
 - **跑分会占满机器**：全线程测试约 40 秒，磁盘测试约 35 秒，期间会和机器上的业务抢资源。
 - Windows 读不到 steal，没有这一项。
 - 首次运行会下载 7-Zip（约 1.5MB）和 fio 或 DiskSpd。Geekbench 首次运行需要下载约 230MB（Linux）或 300MB（Windows）。
+
+## License
+
+[MIT](LICENSE)
