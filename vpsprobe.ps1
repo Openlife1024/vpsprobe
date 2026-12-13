@@ -30,7 +30,7 @@ $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 
-$Version   = '1.1.0'
+$Version   = '1.1.1'
 $ScriptUrl = if ($env:VPSPROBE_URL) { $env:VPSPROBE_URL } else { 'https://raw.githubusercontent.com/Openlife1024/vpsprobe/main/vpsprobe.ps1' }
 
 # ---- 固定参数：方法恒定是趋势可比的前提。改了这些，旧历史就不可比了 ----
@@ -153,6 +153,11 @@ function Show-Report {
   }
   Write-Host 'ST/MT=7-Zip 单/全线程 MIPS（3 次中位数）  Jit=全线程 3 次的抖动幅度  Eff=MT/(ST×vCPU)  RndR/RndW=4K 随机读写 IOPS' -ForegroundColor DarkGray
 
+  # 趋势只用与本次相同测试方法的记录，方法变了就重新建立基线
+  $old = $n
+  $rows = @($rows | Where-Object { $_.toolset -eq $cur.toolset }); $n = $rows.Count
+  if ($n -lt $old) { Write-Host "注意：有 $($old - $n) 条记录的测试方法与本次不同，不参与趋势计算（重新建立基线）。" -ForegroundColor Yellow }
+
   $metrics = @(
     @('st_mips',  '单线程CPU(7z MIPS)', 1, 8, 15),
     @('mt_mips',  '全线程CPU(7z MIPS)', 1, 8, 15),
@@ -203,7 +208,6 @@ function Show-Report {
   $bj = Get-Median $base 'mt_jit'; $rj = Get-Median $recent 'mt_jit'
   if ($null -ne $rj) { Write-Host ('{0,10} {1,10} {2,9} {3,10} {4,9}  {5}' -f (Show $bj), $rj, '', (Show $cur.mt_jit), '', '全线程抖动幅度%') }
   Write-Host ''
-  if ($cur.toolset -ne $rows[0].toolset) { Write-Host '注意：测试方法/工具版本与最早记录不同，跨版本对比不严格可比。' -ForegroundColor Yellow }
   if ($cur.cpu_model -ne $rows[$n - 2].cpu_model) { Write-Host '注意：CPU 型号与上次不同，可能被迁移到了另一台宿主机。' -ForegroundColor Yellow }
   if ($null -ne $rj -and $null -ne $bj -and $rj -gt 10 -and $rj -gt $bj * 2) { Write-Host ('注意：近期抖动幅度是基线的 {0:0.0} 倍，邻居争抢在加剧。' -f ($rj / [Math]::Max($bj, 1))) -ForegroundColor Yellow }
   if ($nAlert) { Write-Host '结论：近期中位数相比基线明显下滑（红色）。这是持续性变化，不是单次抖动，可以保留 history.csv 联系商家。' -ForegroundColor Red }
@@ -231,20 +235,22 @@ Write-Host '  提示：为保证可比，请尽量每天同一时间运行；同
 Write-Host ''
 
 # ---------------------------------------------------------------- 安装 7-Zip（固定版本）
-$Sz = Join-Path $BinDir "7zr-$SzVer.exe"
+# 必须用 64 位的 7za.exe：7zr.exe 是 32 位程序，实测分数低 40%~70%，不能代表机器性能
+$SzSub = if ($Arch -eq 'ARM64') { 'arm64' } else { 'x64' }
+$Sz = Join-Path $BinDir "7za-$SzVer-$SzSub.exe"
 if (-not (Test-Path $Sz)) {
   $v = $SzVer -replace '\.', ''
-  Info "下载 7-Zip $SzVer"
-  if (-not (Get-File "https://github.com/ip7z/7zip/releases/download/$SzVer/7zr.exe" $Sz)) {
-    # 备用：用 7-zip.org 最新 7zr 解出固定版本的 7za.exe
-    $tmp = Join-Path $DataDir 'sz-tmp'; New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-    $ok = (Get-File 'https://www.7-zip.org/a/7zr.exe' "$tmp\7zr.exe") -and (Get-File "https://www.7-zip.org/a/7z$v-extra.7z" "$tmp\extra.7z")
-    if (-not $ok) { Fail '下载 7-Zip 失败' }
-    & "$tmp\7zr.exe" x "$tmp\extra.7z" "-o$tmp\x" -y | Out-Null
-    $sub = if ($Arch -eq 'ARM64') { 'arm64' } else { 'x64' }
-    Copy-Item "$tmp\x\$sub\7za.exe" $Sz
-    Remove-Item $tmp -Recurse -Force
-  }
+  Info "下载 7-Zip $SzVer ($SzSub)"
+  $tmp = Join-Path $DataDir 'sz-tmp'; New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+  $gh = "https://github.com/ip7z/7zip/releases/download/$SzVer"
+  # 7zr.exe（32 位）只用来解压 extra 包，取出其中 64 位的 7za.exe
+  $ok = ((Get-File "$gh/7zr.exe" "$tmp\7zr.exe") -or (Get-File 'https://www.7-zip.org/a/7zr.exe' "$tmp\7zr.exe")) -and
+        ((Get-File "$gh/7z$v-extra.7z" "$tmp\extra.7z") -or (Get-File "https://www.7-zip.org/a/7z$v-extra.7z" "$tmp\extra.7z"))
+  if (-not $ok) { Fail '下载 7-Zip 失败' }
+  & "$tmp\7zr.exe" x "$tmp\extra.7z" "-o$tmp\x" -y | Out-Null
+  if (-not (Test-Path "$tmp\x\$SzSub\7za.exe")) { Fail '解压 7-Zip 失败' }
+  Copy-Item "$tmp\x\$SzSub\7za.exe" $Sz
+  Remove-Item $tmp -Recurse -Force
 }
 
 # ---------------------------------------------------------------- CPU 测试
@@ -265,7 +271,7 @@ function Invoke-SzRounds([string]$mt) {   # 返回 @(中位数, 抖动%, 各次�
 $verLine = (& $Sz | Out-String) -split "`r?`n" | Where-Object { $_ -match '7-Zip' } | Select-Object -First 1
 $realVer = if ($verLine -match '7-Zip\s*\S*\s+(\d+\.\d+)') { $Matches[1] } else { $SzVer }
 if ($realVer -ne $SzVer) { Warn "7-Zip 实际版本 $realVer，与固定版本 $SzVer 不同" }
-$Toolset = "7z${realVer}x$SzRounds/diskspd4kqd32"
+$Toolset = "7z${realVer}-${SzSub}x$SzRounds/diskspd4kqd32"
 
 Info "CPU 单线程 x$SzRounds (7-Zip $realVer) ..."
 $St, $StJ, $StAll = Invoke-SzRounds '-mmt1'

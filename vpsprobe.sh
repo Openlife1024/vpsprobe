@@ -16,7 +16,7 @@
 #   可选 : --gb 运行 Geekbench 6 并上传，留下第三方可查的结果链接（证据链）
 
 set -u
-VERSION="1.1.0"
+VERSION="1.1.1"
 SCRIPT_URL="${VPSPROBE_URL:-https://raw.githubusercontent.com/Openlife1024/vpsprobe/main/vpsprobe.sh}"
 
 # ---- 固定参数：方法恒定是趋势可比的前提。改了这些，旧历史就不可比了 ----
@@ -182,6 +182,12 @@ report() {
     }
     printf "%sST/MT=7-Zip 单/全线程 MIPS（3 次中位数）  Jit=全线程 3 次的抖动幅度  Eff=MT/(ST×vCPU)  RndR/RndW=4K 随机读写 IOPS%s\n", D, N
 
+    # 趋势只用与本次相同测试方法的记录，方法变了就重新建立基线
+    m = 0; tk = d[n,5]
+    for (i = 1; i <= n; i++) if (d[i,5] == tk) { m++; if (m != i) for (c = 1; c <= 17; c++) d[m,c] = d[i,c] }
+    if (m < n) printf "%s注意：有 %d 条记录的测试方法与本次不同，不参与趋势计算（重新建立基线）。%s\n", Y, n - m, N
+    n = m
+
     split("6 7 11 12 13 14 15 16", cols, " ")
     split("单线程CPU(7z MIPS)|全线程CPU(7z MIPS)|4K随机读 IOPS|4K随机写 IOPS|随机读延迟(us)|随机写延迟(us)|Geekbench 单核|Geekbench 多核", names, "|")
     split("1 1 1 1 -1 -1 1 1", dirs, " ")
@@ -223,7 +229,6 @@ report() {
     if (rj != "") printf "%10s %10s %9s %10s %9s  %s\n", show(bj), rj, "", show(d[n,9]), "", "全线程抖动幅度%"
 
     print ""
-    if (d[n,5] != d[1,5]) printf "%s注意：测试方法/工具版本与最早记录不同，跨版本对比不严格可比。%s\n", Y, N
     if (d[n,3] != d[n-1,3]) printf "%s注意：CPU 型号与上次不同，可能被迁移到了另一台宿主机。%s\n", Y, N
     if (isnum(rj) && isnum(bj) && rj > 10 && rj > bj * 2) printf "%s注意：近期抖动幅度是基线的 %.1f 倍，邻居争抢在加剧。%s\n", Y, rj / (bj > 0 ? bj : 1), N
     if (nalert) printf "%s结论：近期中位数相比基线明显下滑（红色）。这是持续性变化，不是单次抖动，可以保留 history.csv 联系商家。%s\n", R, N
