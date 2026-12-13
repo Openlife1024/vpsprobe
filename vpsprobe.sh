@@ -12,11 +12,12 @@
 #
 #   CPU  : 7-Zip 内置基准（单线程 / 全线程，MIPS），版本与参数固定
 #   steal: 全线程测试期间的 CPU steal%（超售最直接的信号）
+#   内存 : sysbench 全线程顺序读/写带宽，每线程独立缓冲区（总计约 512MB），各 3 秒 ×3 次
 #   磁盘 : fio 4K 随机读/写，QD32，direct IO，各 15 秒
 #   可选 : --gb 运行 Geekbench 6 并上传，留下第三方可查的结果链接（证据链）
 
 set -u
-VERSION="1.1.1"
+VERSION="1.2.0"
 SCRIPT_URL="${VPSPROBE_URL:-https://raw.githubusercontent.com/Openlife1024/vpsprobe/main/vpsprobe.sh}"
 
 # ---- 固定参数：方法恒定是趋势可比的前提。改了这些，旧历史就不可比了 ----
@@ -27,13 +28,13 @@ SZ_ITER=3                 # 每次 7z 基准的迭代数
 SZ_DICT="-md23"           # 7z 字典 8MB，小内存机器也跑得动
 DISK_SIZE="256M"          # fio 测试文件大小
 DISK_TIME=15              # fio 每项秒数
-TOOLSET="7z${SZ_VER}x${SZ_ROUNDS}/fio4kqd32"
+MEM_TIME=3                # 内存带宽每次秒数（读、写各 3 次取中位数）
 NEED=8                    # 至少这么多次记录才开始做趋势判定（基线 5 次 + 近期 ≥3 次）
 
 HOME_DIR="${VPSPROBE_HOME:-$HOME/.vpsprobe}"
 HIST="$HOME_DIR/history.csv"
 BIN="$HOME_DIR/bin"
-HEADER="ts,host,cpu_model,vcpu,toolset,st_mips,mt_mips,st_jit,mt_jit,steal_pct,rr_iops,rw_iops,rr_lat_us,rw_lat_us,gb_single,gb_multi,gb_url"
+HEADER="ts,host,cpu_model,vcpu,toolset,st_mips,mt_mips,st_jit,mt_jit,steal_pct,rr_iops,rw_iops,rr_lat_us,rw_lat_us,gb_single,gb_multi,gb_url,mem_rd,mem_wr"
 
 # ---------------------------------------------------------------- 输出
 if [ -t 1 ]; then
@@ -50,7 +51,7 @@ usage() {
 vpsprobe ${VERSION} — VPS 性能体检 / 漂移监测
 
 用法: vpsprobe.sh [选项]
-  (无参数)        跑一轮测试（约 2 分钟）并显示与历史的对比
+  (无参数)        跑一轮测试（约 2.5 分钟）并显示与历史的对比
   --gb            额外运行 Geekbench ${GB_VER} 并上传（约 +5 分钟，首次下载约 230MB）
   --no-disk       跳过磁盘测试
   --history       只显示历史趋势，不测试
@@ -159,6 +160,14 @@ report() {
     for (i = 2; i <= k; i++) { t = v[i]; for (j = i - 1; j >= 1 && v[j] > t; j--) v[j + 1] = v[j]; v[j + 1] = t }
     return (k % 2) ? v[(k + 1) / 2] : (v[k / 2] + v[k / 2 + 1]) / 2
   }
+  function idxs(col,   i, k) { k = 0; for (i = 1; i <= n; i++) if (isnum(d[i, col])) ix[col, ++k] = i; return k }
+  function medx(col, a, b,   i, k, j, t, v) {    # 该列第 a..b 个有效值的中位数（需先调用 idxs）
+    k = 0
+    for (i = a; i <= b; i++) v[++k] = d[ix[col, i], col] + 0
+    if (k == 0) return ""
+    for (i = 2; i <= k; i++) { t = v[i]; for (j = i - 1; j >= 1 && v[j] > t; j--) v[j + 1] = v[j]; v[j + 1] = t }
+    return (k % 2) ? v[(k + 1) / 2] : (v[k / 2] + v[k / 2 + 1]) / 2
+  }
   function eff(i) { return (isnum(d[i,6]) && isnum(d[i,7]) && d[i,4] > 0 && d[i,6] > 0) ? sprintf("%.0f", d[i,7] / (d[i,6] * d[i,4]) * 100) : "-" }
   function show(x) { return (x == "" ? "-" : x) }
   function pct(cur, base) { return (isnum(cur) && isnum(base) && base != 0) ? (cur - base) / base * 100 : "" }
@@ -173,33 +182,34 @@ report() {
   END {
     if (n == 0) { print "还没有历史记录"; exit }
     printf "\n%s最近记录%s（%s，%s vCPU）\n", BD, N, d[n,3], d[n,4]
-    printf "%s%-16s %7s %7s %5s %5s %6s %7s %7s %6s %6s%s\n", D, "time", "ST", "MT", "Jit%", "Eff%", "Steal%", "RndR", "RndW", "GB-S", "GB-M", N
+    printf "%s%-16s %7s %7s %5s %5s %6s %6s %6s %7s %7s %6s %6s%s\n", D, "time", "ST", "MT", "Jit%", "Eff%", "Steal%", "MemR", "MemW", "RndR", "RndW", "GB-S", "GB-M", N
     s = (n > 10) ? n - 9 : 1
     for (i = s; i <= n; i++) {
       mark = (i > 1 && (d[i,3] != d[i-1,3] || d[i,4] != d[i-1,4])) ? Y " <-CPU/核数变化" N : ""
       if (i > 1 && d[i,5] != d[i-1,5]) mark = mark Y " <-测试方法变化" N
-      printf "%-16s %7s %7s %5s %5s %6s %7s %7s %6s %6s%s\n", d[i,1], show(d[i,6]), show(d[i,7]), show(d[i,9]), eff(i), show(d[i,10]), show(d[i,11]), show(d[i,12]), show(d[i,15]), show(d[i,16]), mark
+      printf "%-16s %7s %7s %5s %5s %6s %6s %6s %7s %7s %6s %6s%s\n", d[i,1], show(d[i,6]), show(d[i,7]), show(d[i,9]), eff(i), show(d[i,10]), show(d[i,18]), show(d[i,19]), show(d[i,11]), show(d[i,12]), show(d[i,15]), show(d[i,16]), mark
     }
-    printf "%sST/MT=7-Zip 单/全线程 MIPS（3 次中位数）  Jit=全线程 3 次的抖动幅度  Eff=MT/(ST×vCPU)  RndR/RndW=4K 随机读写 IOPS%s\n", D, N
+    printf "%sST/MT=7-Zip 单/全线程 MIPS（3 次中位数）  Jit=全线程 3 次的抖动幅度  Eff=MT/(ST×vCPU)  MemR/MemW=内存读写带宽 MiB/s  RndR/RndW=4K 随机读写 IOPS%s\n", D, N
 
     # 趋势只用与本次相同测试方法的记录，方法变了就重新建立基线
     m = 0; tk = d[n,5]
-    for (i = 1; i <= n; i++) if (d[i,5] == tk) { m++; if (m != i) for (c = 1; c <= 17; c++) d[m,c] = d[i,c] }
+    for (i = 1; i <= n; i++) if (d[i,5] == tk) { m++; if (m != i) for (c = 1; c <= 19; c++) d[m,c] = d[i,c] }
     if (m < n) printf "%s注意：有 %d 条记录的测试方法与本次不同，不参与趋势计算（重新建立基线）。%s\n", Y, n - m, N
     n = m
 
-    split("6 7 11 12 13 14 15 16", cols, " ")
-    split("单线程CPU(7z MIPS)|全线程CPU(7z MIPS)|4K随机读 IOPS|4K随机写 IOPS|随机读延迟(us)|随机写延迟(us)|Geekbench 单核|Geekbench 多核", names, "|")
-    split("1 1 1 1 -1 -1 1 1", dirs, " ")
-    split("8 8 20 20 25 25 8 8", warns, " ")
-    split("15 15 40 40 50 50 15 15", alerts, " ")
+    split("6 7 18 19 11 12 13 14 15 16", cols, " ")
+    split("单线程CPU(7z MIPS)|全线程CPU(7z MIPS)|内存读带宽(MiB/s)|内存写带宽(MiB/s)|4K随机读 IOPS|4K随机写 IOPS|随机读延迟(us)|随机写延迟(us)|Geekbench 单核|Geekbench 多核", names, "|")
+    split("1 1 1 1 1 1 -1 -1 1 1", dirs, " ")
+    split("8 8 12 12 20 20 25 25 8 8", warns, " ")
+    split("15 15 25 25 40 40 50 50 15 15", alerts, " ")
+    nm = 10
 
     if (n < NEED) {
       printf "\n%s建立基线中（%d/%d 次）%s，暂不做趋势判定。", BD, n, NEED, N
       if (n == 1) { printf "建议每天同一时间跑一次。\n"; exit }
       printf "下面是本次 vs 之前全部记录的中位数，仅供参考：\n"
       printf "%s%10s %10s %9s  %s%s\n", D, "now", "prev-med", "chg", "metric", N
-      for (m = 1; m <= 8; m++) {
+      for (m = 1; m <= nm; m++) {
         c = cols[m]; cur = d[n, c]; if (!isnum(cur)) continue
         b = med(c, 1, n - 1); p = pct(cur, b)
         printf "%10s %10s %s  %s\n", cur, show(b), fmtp(p, lvl(p, dirs[m], warns[m], alerts[m])), names[m]
@@ -208,24 +218,29 @@ report() {
       exit
     }
 
-    ra = (n - 6 > 6) ? n - 6 : 6            # 近期：最近 7 次，且不与基线（1~5）重叠
-    printf "\n%s趋势：近期（最近 %d 次中位数） vs 基线（最初 5 次中位数）%s\n", BD, n - ra + 1, N
+    # 每项指标各自取窗口：基线=该指标最早 5 个有效值，近期=最近 7 个（不与基线重叠）
+    # 这样偶尔才跑的 Geekbench、后来新增的指标也能各自建立基线
+    printf "\n%s趋势：近期（最近 7 次中位数） vs 基线（最早 5 次中位数），每项指标单独计算%s\n", BD, N
     printf "%s%10s %10s %9s %10s %9s  %s%s\n", D, "base", "recent", "drift", "now", "vs-recent", "metric", N
-    for (m = 1; m <= 8; m++) {
-      c = cols[m]; b = med(c, 1, 5); r = med(c, ra, n)
-      if (b == "" || r == "") continue
+    for (m = 1; m <= nm; m++) {
+      c = cols[m]; k = idxs(c); if (k == 0) continue
+      if (k < NEED) { printf "%10s %10s %9s %10s %9s  %s（积累中 %d/%d）\n", "-", "-", "", show(d[n,c]), "", names[m], k, NEED; continue }
+      ra = (k - 6 > 6) ? k - 6 : 6
+      b = medx(c, 1, 5); r = medx(c, ra, k)
       p = pct(r, b); l = lvl(p, dirs[m], warns[m], alerts[m])
       if (l == 2) nalert++; else if (l == 1) nwarn++; else if (l == -1) nup++
       cur = d[n, c]; q = pct(cur, r); lq = lvl(q, dirs[m], warns[m], alerts[m]); if (lq == 2) nspike++
       printf "%10s %10s %s %10s %s  %s\n", b, r, fmtp(p, l), show(cur), fmtp(q, (lq > 0 ? 1 : 0)), names[m]
     }
-    bs = med(10, 1, 5); rs = med(10, ra, n)
+    rs = ""; k = idxs(10)
+    if (k >= NEED) { ra = (k - 6 > 6) ? k - 6 : 6; bs = medx(10, 1, 5); rs = medx(10, ra, k) }
     if (rs != "") {
       c = (rs >= 15) ? R : (rs >= 5) ? Y : G
       if (rs >= 15) nalert++; else if (rs >= 5) nwarn++
       printf "%10s %s%10s%s %9s %10s %9s  %s\n", show(bs), c, rs, N, "", show(d[n,10]), "", "CPU steal%（>5 留意，>15 严重）"
     }
-    bj = med(9, 1, 5); rj = med(9, ra, n)
+    rj = ""; k = idxs(9)
+    if (k >= NEED) { ra = (k - 6 > 6) ? k - 6 : 6; bj = medx(9, 1, 5); rj = medx(9, ra, k) }
     if (rj != "") printf "%10s %10s %9s %10s %9s  %s\n", show(bj), rj, "", show(d[n,9]), "", "全线程抖动幅度%"
 
     print ""
@@ -251,6 +266,10 @@ VCPU=$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo)
 MEM_MB=$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo)
 VIRT=$(systemd-detect-virt 2>/dev/null || echo "?")
 HOST=$(hostname 2>/dev/null | tr ',' '_')
+# 内存带宽：每线程独立缓冲区，总量约 512MB（内存 <2GB 时 256MB），每块取 2 的幂且 ≥8MB，远大于 CPU 缓存
+MEM_BUDGET=512; [ "${MEM_MB:-0}" -lt 2048 ] && MEM_BUDGET=256
+MEM_BLK=8; while [ $((MEM_BLK * 2 * VCPU)) -le "$MEM_BUDGET" ]; do MEM_BLK=$((MEM_BLK * 2)); done
+TOOLSET="7z${SZ_VER}x${SZ_ROUNDS}/fio4kqd32/mem${MEM_BLK}Mx${VCPU}"
 
 echo
 printf '%svpsprobe %s%s  %s\n' "$BD" "$VERSION" "$N" "$(date '+%F %T %Z')"
@@ -279,10 +298,10 @@ fi
 # ---------------------------------------------------------------- CPU 测试
 cpu_stat() { awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8+$9, $9}' /proc/stat; }
 sz_bench() { "$SZ" b "$SZ_ITER" "$SZ_DICT" "$@" 2>&1 | awk '/^Tot:/{v=$NF} END{print v}'; }
-cpu_rounds() {  # cpu_rounds -mmtN  -> 输出 "中位数 抖动% 各次结果"
-  local i v vals=""
+rounds() {  # rounds <测试函数> [参数...]  -> 重复 SZ_ROUNDS 次，输出 "中位数 抖动% 各次结果"
+  local i v vals="" fn="$1"; shift
   for i in $(seq 1 "$SZ_ROUNDS"); do
-    v=$(sz_bench "$1"); [ -n "$v" ] && vals="$vals $v"
+    v=$("$fn" "$@"); [ -n "$v" ] && vals="$vals $v"
   done
   echo $vals | tr ' ' '\n' | sort -n | awk 'NF{a[++k]=$1} END{
     if (k == 0) exit
@@ -292,16 +311,32 @@ cpu_rounds() {  # cpu_rounds -mmtN  -> 输出 "中位数 抖动% 各次结果"
 }
 
 info "CPU 单线程 ×${SZ_ROUNDS} (7-Zip $SZ_VER) ..."
-read -r ST STJ STALL <<<"$(cpu_rounds -mmt1)"
+read -r ST STJ STALL <<<"$(rounds sz_bench -mmt1)"
 info "CPU 全线程 ×${SZ_ROUNDS} (${VCPU} 线程) ..."
 read -r t0 s0 <<<"$(cpu_stat)"
-read -r MT MTJ MTALL <<<"$(cpu_rounds "-mmt$VCPU")"
+read -r MT MTJ MTALL <<<"$(rounds sz_bench "-mmt$VCPU")"
 read -r t1 s1 <<<"$(cpu_stat)"
 STEAL=$(awk -v a="$((t1 - t0))" -v b="$((s1 - s0))" 'BEGIN{ if (a > 0) printf "%.1f", b / a * 100; else print "" }')
 [ -z "${ST:-}" ] && warn "单线程测试没有得到结果"
 [ -z "${MT:-}" ] && warn "全线程测试没有得到结果"
 printf '    单线程 %s%s%s MIPS (%s, 抖动 %s%%)\n' "$BD" "${ST:--}" "$N" "${STALL:--}" "${STJ:--}"
 printf '    全线程 %s%s%s MIPS (%s, 抖动 %s%%)   测试期间 steal %s%%\n' "$BD" "${MT:--}" "$N" "${MTALL:--}" "${MTJ:--}" "${STEAL:--}"
+
+# ---------------------------------------------------------------- 内存带宽
+MEMR=""; MEMW=""
+if need sysbench || { command -v dnf >/dev/null 2>&1 && pkg_install epel-release && need sysbench; }; then
+  mem_bench() {  # mem_bench read|write -> MiB/s
+    sysbench memory --memory-block-size="${MEM_BLK}M" --memory-total-size=100T --memory-scope=local \
+      --memory-oper="$1" --memory-access-mode=seq --threads="$VCPU" --time="$MEM_TIME" run 2>/dev/null |
+    awk '/MiB\/sec/ { gsub(/[()]/, ""); for (i = 2; i <= NF; i++) if ($i == "MiB/sec") v = $(i - 1) } END { if (v != "") printf "%d\n", v }'
+  }
+  info "内存带宽 读/写 ×${SZ_ROUNDS} (${VCPU} 线程 × ${MEM_BLK}MB) ..."
+  read -r MEMR MEMRJ MEMRALL <<<"$(rounds mem_bench read)"
+  read -r MEMW MEMWJ MEMWALL <<<"$(rounds mem_bench write)"
+  printf '    读 %s%s%s MiB/s (抖动 %s%%)   写 %s%s%s MiB/s (抖动 %s%%)\n' "$BD" "${MEMR:--}" "$N" "${MEMRJ:--}" "$BD" "${MEMW:--}" "$N" "${MEMWJ:--}"
+else
+  warn "sysbench 不可用，跳过内存带宽测试"
+fi
 
 # ---------------------------------------------------------------- 磁盘测试
 RR=""; RW=""; RRL=""; RWL=""
@@ -386,6 +421,7 @@ fi
 
 # ---------------------------------------------------------------- 记录并报告
 [ -s "$HIST" ] || echo "$HEADER" >"$HIST"
-echo "$(date '+%F %H:%M'),$HOST,$CPU_MODEL,$VCPU,$TOOLSET,${ST:-},${MT:-},${STJ:-},${MTJ:-},$STEAL,$RR,$RW,$RRL,$RWL,$GBS,$GBM,$GBURL" >>"$HIST"
+[ "$(head -1 "$HIST")" = "$HEADER" ] || sed -i "1s/.*/$HEADER/" "$HIST"   # 旧版表头补上新增的列
+echo "$(date '+%F %H:%M'),$HOST,$CPU_MODEL,$VCPU,$TOOLSET,${ST:-},${MT:-},${STJ:-},${MTJ:-},$STEAL,$RR,$RW,$RRL,$RWL,$GBS,$GBM,$GBURL,${MEMR:-},${MEMW:-}" >>"$HIST"
 report
 printf '\n%s历史: %s   只看趋势: 加 --history   每天定点跑: 加 --cron 04:30%s\n' "$D" "$HIST" "$N"

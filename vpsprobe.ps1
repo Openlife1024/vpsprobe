@@ -12,6 +12,7 @@ https://github.com/Openlife1024/vpsprobe
   - CPU 每项连跑 3 次取中位数，并记录 3 次之间的抖动幅度
   - 趋势判定用「近期中位数 vs 基线中位数」，不拿单次结果下结论
   CPU  : 7-Zip 内置基准（单线程 / 全线程，MIPS），版本与参数固定
+  内存 : 全线程顺序读/写带宽（内置 C# 代码，无需下载），每线程独立缓冲区（总计约 512MB），各 3 秒 x3 次
   磁盘 : Microsoft DiskSpd 4K 随机读/写，QD32，关闭缓存，各 15 秒
   可选 : -Gb 运行 Geekbench 6 并上传，留下第三方可查的结果链接（证据链）
 #>
@@ -30,7 +31,7 @@ $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 
-$Version   = '1.1.1'
+$Version   = '1.2.0'
 $ScriptUrl = if ($env:VPSPROBE_URL) { $env:VPSPROBE_URL } else { 'https://raw.githubusercontent.com/Openlife1024/vpsprobe/main/vpsprobe.ps1' }
 
 # ---- 固定参数：方法恒定是趋势可比的前提。改了这些，旧历史就不可比了 ----
@@ -42,13 +43,14 @@ $SzDict     = '-md23'
 $DiskSize   = '256M'
 $DiskTime   = 15
 $DiskSpdUrl = 'https://github.com/microsoft/diskspd/releases/download/v2.3/DiskSpd.ZIP'
+$MemTime    = 3            # 内存带宽每次秒数（读、写各 3 次取中位数）
 $Need       = 8            # 至少这么多次记录才开始做趋势判定（基线 5 次 + 近期 ≥3 次）
 
 if (-not $DataDir) { $DataDir = if ($env:VPSPROBE_HOME) { $env:VPSPROBE_HOME } else { Join-Path $env:USERPROFILE '.vpsprobe' } }
 $Hist   = Join-Path $DataDir 'history.csv'
 $BinDir = Join-Path $DataDir 'bin'
 $TaskName = 'vpsprobe'
-$Header = 'ts,host,cpu_model,vcpu,toolset,st_mips,mt_mips,st_jit,mt_jit,steal_pct,rr_iops,rw_iops,rr_lat_us,rw_lat_us,gb_single,gb_multi,gb_url'
+$Header = 'ts,host,cpu_model,vcpu,toolset,st_mips,mt_mips,st_jit,mt_jit,steal_pct,rr_iops,rw_iops,rr_lat_us,rw_lat_us,gb_single,gb_multi,gb_url,mem_rd,mem_wr'
 
 function Info($m) { Write-Host '==> ' -ForegroundColor Cyan -NoNewline; Write-Host $m }
 function Warn($m) { Write-Host '[!] ' -ForegroundColor Yellow -NoNewline; Write-Host $m }
@@ -64,7 +66,7 @@ if ($Help) {
 vpsprobe $Version — VPS 性能体检 / 漂移监测（Windows）
 
 参数:
-  (无参数)          跑一轮测试（约 2 分钟）并显示与历史的对比
+  (无参数)          跑一轮测试（约 2.5 分钟）并显示与历史的对比
   -Gb               额外运行 Geekbench $GbVer 并上传（约 +5 分钟，首次下载约 300MB，需管理员）
   -NoDisk           跳过磁盘测试
   -History          只显示历史趋势，不测试
@@ -138,20 +140,20 @@ function Show-Report {
   $cur = $rows[$n - 1]
   Write-Host ''
   Write-Host "最近记录（$($cur.cpu_model)，$($cur.vcpu) vCPU）"
-  $fmt = '{0,-16} {1,7} {2,7} {3,5} {4,5} {5,6} {6,7} {7,7} {8,6} {9,6}'
-  Write-Host ($fmt -f 'time','ST','MT','Jit%','Eff%','Steal%','RndR','RndW','GB-S','GB-M') -ForegroundColor DarkGray
+  $fmt = '{0,-16} {1,7} {2,7} {3,5} {4,5} {5,6} {6,6} {7,6} {8,7} {9,7} {10,6} {11,6}'
+  Write-Host ($fmt -f 'time','ST','MT','Jit%','Eff%','Steal%','MemR','MemW','RndR','RndW','GB-S','GB-M') -ForegroundColor DarkGray
   for ($i = [Math]::Max(0, $n - 10); $i -lt $n; $i++) {
     $r = $rows[$i]
     $eff = '-'
     if ((Test-Num $r.st_mips) -and (Test-Num $r.mt_mips) -and [double]$r.st_mips -gt 0 -and [int]$r.vcpu -gt 0) {
       $eff = [Math]::Round([double]$r.mt_mips / ([double]$r.st_mips * [int]$r.vcpu) * 100)
     }
-    Write-Host ($fmt -f $r.ts, (Show $r.st_mips), (Show $r.mt_mips), (Show $r.mt_jit), $eff, (Show $r.steal_pct), (Show $r.rr_iops), (Show $r.rw_iops), (Show $r.gb_single), (Show $r.gb_multi)) -NoNewline
+    Write-Host ($fmt -f $r.ts, (Show $r.st_mips), (Show $r.mt_mips), (Show $r.mt_jit), $eff, (Show $r.steal_pct), (Show $r.mem_rd), (Show $r.mem_wr), (Show $r.rr_iops), (Show $r.rw_iops), (Show $r.gb_single), (Show $r.gb_multi)) -NoNewline
     if ($i -gt 0 -and ($r.cpu_model -ne $rows[$i-1].cpu_model -or $r.vcpu -ne $rows[$i-1].vcpu)) { Write-Host ' <-CPU/核数变化' -ForegroundColor Yellow -NoNewline }
     if ($i -gt 0 -and $r.toolset -ne $rows[$i-1].toolset) { Write-Host ' <-测试方法变化' -ForegroundColor Yellow -NoNewline }
     Write-Host ''
   }
-  Write-Host 'ST/MT=7-Zip 单/全线程 MIPS（3 次中位数）  Jit=全线程 3 次的抖动幅度  Eff=MT/(ST×vCPU)  RndR/RndW=4K 随机读写 IOPS' -ForegroundColor DarkGray
+  Write-Host 'ST/MT=7-Zip 单/全线程 MIPS（3 次中位数）  Jit=全线程 3 次的抖动幅度  Eff=MT/(ST×vCPU)  MemR/MemW=内存读写带宽 MiB/s  RndR/RndW=4K 随机读写 IOPS' -ForegroundColor DarkGray
 
   # 趋势只用与本次相同测试方法的记录，方法变了就重新建立基线
   $old = $n
@@ -161,6 +163,8 @@ function Show-Report {
   $metrics = @(
     @('st_mips',  '单线程CPU(7z MIPS)', 1, 8, 15),
     @('mt_mips',  '全线程CPU(7z MIPS)', 1, 8, 15),
+    @('mem_rd',   '内存读带宽(MiB/s)',  1, 12, 25),
+    @('mem_wr',   '内存写带宽(MiB/s)',  1, 12, 25),
     @('rr_iops',  '4K随机读 IOPS',      1, 20, 40),
     @('rw_iops',  '4K随机写 IOPS',      1, 20, 40),
     @('rr_lat_us','随机读延迟(us)',    -1, 25, 50),
@@ -186,16 +190,25 @@ function Show-Report {
     return
   }
 
-  $ra = [Math]::Max(5, $n - 7)           # 近期：最近 7 次，且不与基线（前 5 次）重叠（0 起下标）
-  $base = $rows[0..4]; $recent = $rows[$ra..($n - 1)]
+  # 每项指标各自取窗口：基线=该指标最早 5 个有效值，近期=最近 7 个（不与基线重叠）
+  # 这样偶尔才跑的 Geekbench、后来新增的指标也能各自建立基线
+  function Get-Window($col) {   # 返回 @{b=基线行; r=近期行}，有效值不足 $Need 个时返回 $null
+    $v = @($rows | Where-Object { Test-Num $_.$col }); $k = $v.Count
+    if ($k -lt $Need) { return $null }
+    $ra = [Math]::Max(5, $k - 7)
+    return @{ b = @($v[0..4]); r = @($v[$ra..($k - 1)]) }
+  }
   Write-Host ''
-  Write-Host "趋势：近期（最近 $($n - $ra) 次中位数） vs 基线（最初 5 次中位数）"
+  Write-Host '趋势：近期（最近 7 次中位数） vs 基线（最早 5 次中位数），每项指标单独计算'
   Write-Host ('{0,10} {1,10} {2,9} {3,10} {4,9}  {5}' -f 'base','recent','drift','now','vs-recent','metric') -ForegroundColor DarkGray
   $nAlert = 0; $nWarn = 0; $nUp = 0; $nSpike = 0
   foreach ($m in $metrics) {
     $col = $m[0]
-    $b = Get-Median $base $col; $r = Get-Median $recent $col
-    if ($null -eq $b -or $null -eq $r) { continue }
+    $k = @($rows | Where-Object { Test-Num $_.$col }).Count
+    if ($k -eq 0) { continue }
+    if ($k -lt $Need) { Write-Host ('{0,10} {1,10} {2,9} {3,10} {4,9}  {5}（积累中 {6}/{7}）' -f '-', '-', '', (Show $cur.$col), '', $m[1], $k, $Need); continue }
+    $w = Get-Window $col
+    $b = Get-Median $w.b $col; $r = Get-Median $w.r $col
     $p = Get-Pct $r $b; $l = Get-Level $p $m[2] $m[3] $m[4]
     if ($l -eq 2) { $nAlert++ } elseif ($l -eq 1) { $nWarn++ } elseif ($l -eq -1) { $nUp++ }
     $q = Get-Pct $cur.$col $r; $lq = Get-Level $q $m[2] $m[3] $m[4]; if ($lq -eq 2) { $nSpike++ }
@@ -205,7 +218,8 @@ function Show-Report {
     Write-Pct $q ([int]($lq -gt 0))
     Write-Host "  $($m[1])"
   }
-  $bj = Get-Median $base 'mt_jit'; $rj = Get-Median $recent 'mt_jit'
+  $bj = $null; $rj = $null; $w = Get-Window 'mt_jit'
+  if ($w) { $bj = Get-Median $w.b 'mt_jit'; $rj = Get-Median $w.r 'mt_jit' }
   if ($null -ne $rj) { Write-Host ('{0,10} {1,10} {2,9} {3,10} {4,9}  {5}' -f (Show $bj), $rj, '', (Show $cur.mt_jit), '', '全线程抖动幅度%') }
   Write-Host ''
   if ($cur.cpu_model -ne $rows[$n - 2].cpu_model) { Write-Host '注意：CPU 型号与上次不同，可能被迁移到了另一台宿主机。' -ForegroundColor Yellow }
@@ -260,8 +274,9 @@ function Invoke-SzBench([string]$mt) {
   if ($line) { return ($line.Trim() -split '\s+')[-1] }
   return ''
 }
-function Invoke-SzRounds([string]$mt) {   # 返回 @(中位数, 抖动%, 各次结果)
-  $v = @(1..$SzRounds | ForEach-Object { Invoke-SzBench $mt } | Where-Object { Test-Num $_ } | ForEach-Object { [double]$_ } | Sort-Object)
+function Invoke-SzRounds([string]$mt) { return Invoke-Rounds { Invoke-SzBench $mt } }
+function Invoke-Rounds([scriptblock]$fn) {   # 重复 $SzRounds 次，返回 @(中位数, 抖动%, 各次结果)
+  $v = @(1..$SzRounds | ForEach-Object { & $fn } | Where-Object { Test-Num $_ } | ForEach-Object { [double]$_ } | Sort-Object)
   if ($v.Count -eq 0) { return @('', '', '') }
   $k = $v.Count
   $med = if ($k % 2) { $v[($k - 1) / 2] } else { ($v[$k / 2 - 1] + $v[$k / 2]) / 2 }
@@ -271,7 +286,10 @@ function Invoke-SzRounds([string]$mt) {   # 返回 @(中位数, 抖动%, 各次�
 $verLine = (& $Sz | Out-String) -split "`r?`n" | Where-Object { $_ -match '7-Zip' } | Select-Object -First 1
 $realVer = if ($verLine -match '7-Zip\s*\S*\s+(\d+\.\d+)') { $Matches[1] } else { $SzVer }
 if ($realVer -ne $SzVer) { Warn "7-Zip 实际版本 $realVer，与固定版本 $SzVer 不同" }
-$Toolset = "7z${realVer}-${SzSub}x$SzRounds/diskspd4kqd32"
+# 内存带宽：每线程独立缓冲区，总量约 512MB（内存 <2GB 时 256MB），每块取 2 的幂且 ≥8MB，远大于 CPU 缓存
+$MemBudget = if ($MemMB -lt 2048) { 256 } else { 512 }
+$MemBlk = 8; while ($MemBlk * 2 * $Vcpu -le $MemBudget) { $MemBlk *= 2 }
+$Toolset = "7z${realVer}-${SzSub}x$SzRounds/diskspd4kqd32/mem${MemBlk}Mx$Vcpu"
 
 Info "CPU 单线程 x$SzRounds (7-Zip $realVer) ..."
 $St, $StJ, $StAll = Invoke-SzRounds '-mmt1'
@@ -281,6 +299,53 @@ if (-not $St) { Warn '单线程测试没有得到结果' }
 if (-not $Mt) { Warn '全线程测试没有得到结果' }
 Write-Host "    单线程 $(Show $St) MIPS ($StAll, 抖动 $(Show $StJ)%)"
 Write-Host "    全线程 $(Show $Mt) MIPS ($MtAll, 抖动 $(Show $MtJ)%)   (Windows 无法读取 steal)"
+
+# ---------------------------------------------------------------- 内存带宽
+$MemR = ''; $MemW = ''
+$memSrc = @'
+using System; using System.Threading; using System.Diagnostics;
+public static class VpMem {
+  public static long Sink;
+  static volatile bool stop;
+  // threads 个线程各自顺序读/写自己的 mb MB 缓冲区，持续 ms 毫秒，返回总带宽 MiB/s
+  public static double Run(int threads, int mb, bool write, int ms) {
+    int len = mb * 131072;
+    long[][] bufs = new long[threads][];
+    for (int t = 0; t < threads; t++) bufs[t] = new long[len];
+    long[] passes = new long[threads];
+    ManualResetEvent go = new ManualResetEvent(false);
+    stop = false;
+    Thread[] th = new Thread[threads];
+    for (int t = 0; t < threads; t++) {
+      int id = t;
+      th[t] = new Thread(() => {
+        long[] a = bufs[id]; long s = 0;
+        go.WaitOne();
+        while (!stop) {
+          if (write) { for (int i = 0; i < a.Length; i++) a[i] = i; }
+          else { for (int i = 0; i < a.Length; i++) s += a[i]; }
+          passes[id]++;
+        }
+        Interlocked.Add(ref Sink, s);
+      });
+      th[t].Start();
+    }
+    Stopwatch sw = Stopwatch.StartNew(); go.Set(); Thread.Sleep(ms); stop = true;
+    foreach (Thread x in th) x.Join();
+    double sec = sw.Elapsed.TotalSeconds; long p = 0;
+    foreach (long v in passes) p += v;
+    return p * (double)mb / sec;
+  }
+}
+'@
+try {
+  if (-not ('VpMem' -as [type])) { Add-Type -TypeDefinition $memSrc }
+  Info "内存带宽 读/写 x$SzRounds ($Vcpu 线程 x ${MemBlk}MB) ..."
+  $MemR, $MemRJ, $null = Invoke-Rounds { [Math]::Round([VpMem]::Run($Vcpu, $MemBlk, $false, $MemTime * 1000)) }
+  $MemW, $MemWJ, $null = Invoke-Rounds { [Math]::Round([VpMem]::Run($Vcpu, $MemBlk, $true, $MemTime * 1000)) }
+  [GC]::Collect()
+  Write-Host "    读 $(Show $MemR) MiB/s (抖动 $(Show $MemRJ)%)   写 $(Show $MemW) MiB/s (抖动 $(Show $MemWJ)%)"
+} catch { Warn "内存带宽测试出错: $($_.Exception.Message)" }
 
 # ---------------------------------------------------------------- 磁盘测试
 $Rr = ''; $Rw = ''; $RrL = ''; $RwL = ''
@@ -375,7 +440,9 @@ if ($Gb) {
 
 # ---------------------------------------------------------------- 记录并报告
 if (-not (Test-Path $Hist)) { Set-Content -Path $Hist -Value $Header -Encoding ascii }
-$line = @((Get-Date -Format 'yyyy-MM-dd HH:mm'), $HostName, $CpuModel, $Vcpu, $Toolset, $St, $Mt, $StJ, $MtJ, '', $Rr, $Rw, $RrL, $RwL, $GbS, $GbM, $GbUrl) -join ','
+$lines = @(Get-Content $Hist)
+if ($lines[0] -ne $Header) { $lines[0] = $Header; Set-Content -Path $Hist -Value $lines -Encoding ascii }   # 旧版表头补上新增的列
+$line = @((Get-Date -Format 'yyyy-MM-dd HH:mm'), $HostName, $CpuModel, $Vcpu, $Toolset, $St, $Mt, $StJ, $MtJ, '', $Rr, $Rw, $RrL, $RwL, $GbS, $GbM, $GbUrl, $MemR, $MemW) -join ','
 Add-Content -Path $Hist -Value $line -Encoding ascii
 Show-Report
 Write-Host ''
