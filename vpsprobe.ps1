@@ -1,0 +1,376 @@
+<#
+vpsprobe.ps1 — VPS 性能体检 / 漂移监测（Windows，PowerShell 5.1+）
+https://github.com/Openlife1024/vpsprobe
+
+一键运行（管理员 PowerShell）:
+  irm https://raw.githubusercontent.com/Openlife1024/vpsprobe/main/vpsprobe.ps1 | iex
+带参数:
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Openlife1024/vpsprobe/main/vpsprobe.ps1))) -Gb
+
+每次运行做一轮固定方法的测试，结果追加到 %USERPROFILE%\.vpsprobe\history.csv。
+超售机器的邻居抖动是常态，所以：
+  - CPU 每项连跑 3 次取中位数，并记录 3 次之间的抖动幅度
+  - 趋势判定用「近期中位数 vs 基线中位数」，不拿单次结果下结论
+  CPU  : 7-Zip 内置基准（单线程 / 全线程，MIPS），版本与参数固定
+  磁盘 : Microsoft DiskSpd 4K 随机读/写，QD32，关闭缓存，各 15 秒
+  可选 : -Gb 运行 Geekbench 6 并上传，留下第三方可查的结果链接（证据链）
+#>
+param(
+  [switch]$Gb,
+  [switch]$NoDisk,
+  [switch]$History,
+  [string]$Schedule,
+  [switch]$Unschedule,
+  [string]$DataDir,
+  [switch]$Help
+)
+
+$ErrorActionPreference = 'Continue'   # PS 5.1 下 Stop 会把原生程序的 stderr 当异常
+$ProgressPreference = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+
+$Version   = '1.1.0'
+$ScriptUrl = if ($env:VPSPROBE_URL) { $env:VPSPROBE_URL } else { 'https://raw.githubusercontent.com/Openlife1024/vpsprobe/main/vpsprobe.ps1' }
+
+# ---- 固定参数：方法恒定是趋势可比的前提。改了这些，旧历史就不可比了 ----
+$SzVer      = '25.01'
+$GbVer      = '6.7.2'
+$SzRounds   = 3            # CPU 每项重复次数（取中位数）
+$SzIter     = 3            # 每次 7z 基准的迭代数
+$SzDict     = '-md23'
+$DiskSize   = '256M'
+$DiskTime   = 15
+$DiskSpdUrl = 'https://github.com/microsoft/diskspd/releases/download/v2.3/DiskSpd.ZIP'
+$Need       = 8            # 至少这么多次记录才开始做趋势判定（基线 5 次 + 近期 ≥3 次）
+
+if (-not $DataDir) { $DataDir = if ($env:VPSPROBE_HOME) { $env:VPSPROBE_HOME } else { Join-Path $env:USERPROFILE '.vpsprobe' } }
+$Hist   = Join-Path $DataDir 'history.csv'
+$BinDir = Join-Path $DataDir 'bin'
+$TaskName = 'vpsprobe'
+$Header = 'ts,host,cpu_model,vcpu,toolset,st_mips,mt_mips,st_jit,mt_jit,steal_pct,rr_iops,rw_iops,rr_lat_us,rw_lat_us,gb_single,gb_multi,gb_url'
+
+function Info($m) { Write-Host '==> ' -ForegroundColor Cyan -NoNewline; Write-Host $m }
+function Warn($m) { Write-Host '[!] ' -ForegroundColor Yellow -NoNewline; Write-Host $m }
+function Fail($m) { Write-Host '[x] ' -ForegroundColor Red -NoNewline; Write-Host $m; throw "vpsprobe: $m" }
+function Test-Admin { ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+function Get-File($url, $out) {
+  try { Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing -TimeoutSec 600; return $true }
+  catch { Remove-Item $out -ErrorAction SilentlyContinue; return $false }
+}
+
+if ($Help) {
+  @"
+vpsprobe $Version — VPS 性能体检 / 漂移监测（Windows）
+
+参数:
+  (无参数)          跑一轮测试（约 2 分钟）并显示与历史的对比
+  -Gb               额外运行 Geekbench $GbVer 并上传（约 +5 分钟，首次下载约 300MB，需管理员）
+  -NoDisk           跳过磁盘测试
+  -History          只显示历史趋势，不测试
+  -Schedule HH:MM   每天定点自动运行（需管理员，可与 -Gb/-NoDisk 组合）
+  -Unschedule       删除定时任务
+  -DataDir 路径     数据目录（默认 $DataDir）
+"@ | Write-Host
+  return
+}
+
+New-Item -ItemType Directory -Force -Path $DataDir, $BinDir | Out-Null
+
+# ---------------------------------------------------------------- 定时任务
+if ($Unschedule) {
+  Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+  Info '已删除定时任务'
+  return
+}
+
+if ($Schedule) {
+  if ($Schedule -notmatch '^([01]?\d|2[0-3]):[0-5]\d$') { Fail '-Schedule 需要 HH:MM，例如 -Schedule 04:30' }
+  if (-not (Test-Admin)) { Fail '设置定时任务需要管理员 PowerShell' }
+  $target = Join-Path $DataDir 'vpsprobe.ps1'
+  $text = $null
+  if ($PSCommandPath) { $text = [IO.File]::ReadAllText($PSCommandPath) }
+  elseif ($MyInvocation.MyCommand.ScriptBlock -and "$($MyInvocation.MyCommand.ScriptBlock)" -match 'vpsprobe') { $text = "$($MyInvocation.MyCommand.ScriptBlock)" }
+  else {
+    try { $text = (Invoke-WebRequest -Uri $ScriptUrl -UseBasicParsing).Content } catch { Fail "无法从 $ScriptUrl 下载脚本" }
+  }
+  [IO.File]::WriteAllText($target, $text, (New-Object Text.UTF8Encoding $true))   # 带 BOM，PS 5.1 才能正确读中文
+  $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$target`" -DataDir `"$DataDir`""
+  if ($Gb) { $arg += ' -Gb' }
+  if ($NoDisk) { $arg += ' -NoDisk' }
+  $action  = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c powershell.exe $arg >> `"$(Join-Path $DataDir 'task.log')`" 2>&1"
+  $trigger = New-ScheduledTaskTrigger -Daily -At $Schedule
+  $princ   = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+  $set     = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 1) -StartWhenAvailable
+  Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $princ -Settings $set -Force | Out-Null
+  Info "已设置每天 $Schedule 自动运行（任务名 $TaskName），日志: $(Join-Path $DataDir 'task.log')"
+  Info "查看趋势: powershell -File `"$target`" -DataDir `"$DataDir`" -History"
+  return
+}
+
+# ---------------------------------------------------------------- 历史报告
+function Test-Num($x) { return ("$x" -match '^-?\d+(\.\d+)?$') }
+function Get-Median($rows, $col) {
+  $v = @($rows | ForEach-Object { $_.$col } | Where-Object { Test-Num $_ } | ForEach-Object { [double]$_ } | Sort-Object)
+  if ($v.Count -eq 0) { return $null }
+  if ($v.Count % 2) { return $v[($v.Count - 1) / 2] }
+  return ($v[$v.Count / 2 - 1] + $v[$v.Count / 2]) / 2
+}
+function Show($x) { if ("$x" -eq '') { '-' } else { "$x" } }
+function Get-Pct($c, $b) { if ((Test-Num $c) -and (Test-Num $b) -and [double]$b -ne 0) { return ([double]$c - [double]$b) / [double]$b * 100 } return $null }
+function Get-Level($p, $dir, $w, $a) {   # 2=明显变差 1=轻微变差 -1=明显变好 0=持平
+  if ($null -eq $p) { return 0 }
+  $bad = $p * $dir
+  if ($bad -le -$a) { return 2 } elseif ($bad -le -$w) { return 1 } elseif ($bad -ge $w) { return -1 }
+  return 0
+}
+function Write-Pct($p, $lvl) {
+  if ($null -eq $p) { Write-Host ('{0,9}' -f '-') -NoNewline; return }
+  $color = 'Green'; if ($lvl -eq 2) { $color = 'Red' } elseif ($lvl -eq 1) { $color = 'Yellow' }
+  Write-Host ('{0,8:+0.0;-0.0;0.0}%' -f $p) -ForegroundColor $color -NoNewline
+}
+
+function Show-Report {
+  if (-not (Test-Path $Hist)) { Warn '还没有历史记录'; return }
+  $rows = @(Import-Csv $Hist)
+  $n = $rows.Count
+  if ($n -eq 0) { Warn '还没有历史记录'; return }
+  $cur = $rows[$n - 1]
+  Write-Host ''
+  Write-Host "最近记录（$($cur.cpu_model)，$($cur.vcpu) vCPU）"
+  $fmt = '{0,-16} {1,7} {2,7} {3,5} {4,5} {5,6} {6,7} {7,7} {8,6} {9,6}'
+  Write-Host ($fmt -f 'time','ST','MT','Jit%','Eff%','Steal%','RndR','RndW','GB-S','GB-M') -ForegroundColor DarkGray
+  for ($i = [Math]::Max(0, $n - 10); $i -lt $n; $i++) {
+    $r = $rows[$i]
+    $eff = '-'
+    if ((Test-Num $r.st_mips) -and (Test-Num $r.mt_mips) -and [double]$r.st_mips -gt 0 -and [int]$r.vcpu -gt 0) {
+      $eff = [Math]::Round([double]$r.mt_mips / ([double]$r.st_mips * [int]$r.vcpu) * 100)
+    }
+    Write-Host ($fmt -f $r.ts, (Show $r.st_mips), (Show $r.mt_mips), (Show $r.mt_jit), $eff, (Show $r.steal_pct), (Show $r.rr_iops), (Show $r.rw_iops), (Show $r.gb_single), (Show $r.gb_multi)) -NoNewline
+    if ($i -gt 0 -and ($r.cpu_model -ne $rows[$i-1].cpu_model -or $r.vcpu -ne $rows[$i-1].vcpu)) { Write-Host ' <-CPU/核数变化' -ForegroundColor Yellow -NoNewline }
+    if ($i -gt 0 -and $r.toolset -ne $rows[$i-1].toolset) { Write-Host ' <-测试方法变化' -ForegroundColor Yellow -NoNewline }
+    Write-Host ''
+  }
+  Write-Host 'ST/MT=7-Zip 单/全线程 MIPS（3 次中位数）  Jit=全线程 3 次的抖动幅度  Eff=MT/(ST×vCPU)  RndR/RndW=4K 随机读写 IOPS' -ForegroundColor DarkGray
+
+  $metrics = @(
+    @('st_mips',  '单线程CPU(7z MIPS)', 1, 8, 15),
+    @('mt_mips',  '全线程CPU(7z MIPS)', 1, 8, 15),
+    @('rr_iops',  '4K随机读 IOPS',      1, 20, 40),
+    @('rw_iops',  '4K随机写 IOPS',      1, 20, 40),
+    @('rr_lat_us','随机读延迟(us)',    -1, 25, 50),
+    @('rw_lat_us','随机写延迟(us)',    -1, 25, 50),
+    @('gb_single','Geekbench 单核',     1, 8, 15),
+    @('gb_multi', 'Geekbench 多核',     1, 8, 15)
+  )
+
+  if ($n -lt $Need) {
+    Write-Host ''
+    Write-Host "建立基线中（$n/$Need 次），暂不做趋势判定。" -NoNewline
+    if ($n -eq 1) { Write-Host '建议每天同一时间跑一次。'; return }
+    Write-Host '下面是本次 vs 之前全部记录的中位数，仅供参考：'
+    Write-Host ('{0,10} {1,10} {2,9}  {3}' -f 'now','prev-med','chg','metric') -ForegroundColor DarkGray
+    $prev = $rows[0..($n - 2)]
+    foreach ($m in $metrics) {
+      $col = $m[0]; if (-not (Test-Num $cur.$col)) { continue }
+      $b = Get-Median $prev $col; $p = Get-Pct $cur.$col $b
+      Write-Host ('{0,10} {1,10} ' -f $cur.$col, (Show $b)) -NoNewline
+      Write-Pct $p (Get-Level $p $m[2] $m[3] $m[4])
+      Write-Host "  $($m[1])"
+    }
+    return
+  }
+
+  $ra = [Math]::Max(5, $n - 7)           # 近期：最近 7 次，且不与基线（前 5 次）重叠（0 起下标）
+  $base = $rows[0..4]; $recent = $rows[$ra..($n - 1)]
+  Write-Host ''
+  Write-Host "趋势：近期（最近 $($n - $ra) 次中位数） vs 基线（最初 5 次中位数）"
+  Write-Host ('{0,10} {1,10} {2,9} {3,10} {4,9}  {5}' -f 'base','recent','drift','now','vs-recent','metric') -ForegroundColor DarkGray
+  $nAlert = 0; $nWarn = 0; $nUp = 0; $nSpike = 0
+  foreach ($m in $metrics) {
+    $col = $m[0]
+    $b = Get-Median $base $col; $r = Get-Median $recent $col
+    if ($null -eq $b -or $null -eq $r) { continue }
+    $p = Get-Pct $r $b; $l = Get-Level $p $m[2] $m[3] $m[4]
+    if ($l -eq 2) { $nAlert++ } elseif ($l -eq 1) { $nWarn++ } elseif ($l -eq -1) { $nUp++ }
+    $q = Get-Pct $cur.$col $r; $lq = Get-Level $q $m[2] $m[3] $m[4]; if ($lq -eq 2) { $nSpike++ }
+    Write-Host ('{0,10} {1,10} ' -f $b, $r) -NoNewline
+    Write-Pct $p $l
+    Write-Host (' {0,10} ' -f (Show $cur.$col)) -NoNewline
+    Write-Pct $q ([int]($lq -gt 0))
+    Write-Host "  $($m[1])"
+  }
+  $bj = Get-Median $base 'mt_jit'; $rj = Get-Median $recent 'mt_jit'
+  if ($null -ne $rj) { Write-Host ('{0,10} {1,10} {2,9} {3,10} {4,9}  {5}' -f (Show $bj), $rj, '', (Show $cur.mt_jit), '', '全线程抖动幅度%') }
+  Write-Host ''
+  if ($cur.toolset -ne $rows[0].toolset) { Write-Host '注意：测试方法/工具版本与最早记录不同，跨版本对比不严格可比。' -ForegroundColor Yellow }
+  if ($cur.cpu_model -ne $rows[$n - 2].cpu_model) { Write-Host '注意：CPU 型号与上次不同，可能被迁移到了另一台宿主机。' -ForegroundColor Yellow }
+  if ($null -ne $rj -and $null -ne $bj -and $rj -gt 10 -and $rj -gt $bj * 2) { Write-Host ('注意：近期抖动幅度是基线的 {0:0.0} 倍，邻居争抢在加剧。' -f ($rj / [Math]::Max($bj, 1))) -ForegroundColor Yellow }
+  if ($nAlert) { Write-Host '结论：近期中位数相比基线明显下滑（红色）。这是持续性变化，不是单次抖动，可以保留 history.csv 联系商家。' -ForegroundColor Red }
+  elseif ($nWarn) { Write-Host '结论：近期相比基线有轻微下滑（黄色），继续观察。' -ForegroundColor Yellow }
+  elseif ($nUp) { Write-Host '结论：近期相比基线有明显提升，可能是母鸡调载或迁移。' -ForegroundColor Green }
+  else { Write-Host '结论：近期与基线一致，未见持续性漂移。' -ForegroundColor Green }
+  if ($nSpike) { Write-Host '另：本次结果明显低于近期水平，多半是一时的邻居高峰，单次不必在意。' -ForegroundColor DarkGray }
+}
+
+if ($History) { Show-Report; return }
+
+# ---------------------------------------------------------------- 系统信息
+$cpu  = Get-CimInstance Win32_Processor | Select-Object -First 1
+$cs   = Get-CimInstance Win32_ComputerSystem
+$CpuModel = (($cpu.Name -replace ',', ' ') -replace '\s+', ' ').Trim()
+$Vcpu = [Environment]::ProcessorCount
+$MemMB = [Math]::Round($cs.TotalPhysicalMemory / 1MB)
+$HostName = $env:COMPUTERNAME -replace ',', '_'
+$Arch = $env:PROCESSOR_ARCHITECTURE
+
+Write-Host ''
+Write-Host "vpsprobe $Version  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
+Write-Host "  CPU : $CpuModel  x$Vcpu vCPU   内存: $MemMB MB   平台: $($cs.Manufacturer) $($cs.Model)   系统: $([Environment]::OSVersion.VersionString)"
+Write-Host '  提示：为保证可比，请尽量每天同一时间运行；同一商家的多台机器不要同时跑。' -ForegroundColor DarkGray
+Write-Host ''
+
+# ---------------------------------------------------------------- 安装 7-Zip（固定版本）
+$Sz = Join-Path $BinDir "7zr-$SzVer.exe"
+if (-not (Test-Path $Sz)) {
+  $v = $SzVer -replace '\.', ''
+  Info "下载 7-Zip $SzVer"
+  if (-not (Get-File "https://github.com/ip7z/7zip/releases/download/$SzVer/7zr.exe" $Sz)) {
+    # 备用：用 7-zip.org 最新 7zr 解出固定版本的 7za.exe
+    $tmp = Join-Path $DataDir 'sz-tmp'; New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    $ok = (Get-File 'https://www.7-zip.org/a/7zr.exe' "$tmp\7zr.exe") -and (Get-File "https://www.7-zip.org/a/7z$v-extra.7z" "$tmp\extra.7z")
+    if (-not $ok) { Fail '下载 7-Zip 失败' }
+    & "$tmp\7zr.exe" x "$tmp\extra.7z" "-o$tmp\x" -y | Out-Null
+    $sub = if ($Arch -eq 'ARM64') { 'arm64' } else { 'x64' }
+    Copy-Item "$tmp\x\$sub\7za.exe" $Sz
+    Remove-Item $tmp -Recurse -Force
+  }
+}
+
+# ---------------------------------------------------------------- CPU 测试
+function Invoke-SzBench([string]$mt) {
+  $out = & $Sz b $SzIter $SzDict $mt | Out-String
+  $line = ($out -split "`r?`n") | Where-Object { $_ -match '^Tot:' } | Select-Object -Last 1
+  if ($line) { return ($line.Trim() -split '\s+')[-1] }
+  return ''
+}
+function Invoke-SzRounds([string]$mt) {   # 返回 @(中位数, 抖动%, 各次结果)
+  $v = @(1..$SzRounds | ForEach-Object { Invoke-SzBench $mt } | Where-Object { Test-Num $_ } | ForEach-Object { [double]$_ } | Sort-Object)
+  if ($v.Count -eq 0) { return @('', '', '') }
+  $k = $v.Count
+  $med = if ($k % 2) { $v[($k - 1) / 2] } else { ($v[$k / 2 - 1] + $v[$k / 2]) / 2 }
+  $jit = [Math]::Round(($v[$k - 1] - $v[0]) / $med * 100, 1)
+  return @([int]$med, $jit, ($v -join '/'))
+}
+$verLine = (& $Sz | Out-String) -split "`r?`n" | Where-Object { $_ -match '7-Zip' } | Select-Object -First 1
+$realVer = if ($verLine -match '7-Zip\s*\S*\s+(\d+\.\d+)') { $Matches[1] } else { $SzVer }
+if ($realVer -ne $SzVer) { Warn "7-Zip 实际版本 $realVer，与固定版本 $SzVer 不同" }
+$Toolset = "7z${realVer}x$SzRounds/diskspd4kqd32"
+
+Info "CPU 单线程 x$SzRounds (7-Zip $realVer) ..."
+$St, $StJ, $StAll = Invoke-SzRounds '-mmt1'
+Info "CPU 全线程 x$SzRounds ($Vcpu 线程) ..."
+$Mt, $MtJ, $MtAll = Invoke-SzRounds "-mmt$Vcpu"
+if (-not $St) { Warn '单线程测试没有得到结果' }
+if (-not $Mt) { Warn '全线程测试没有得到结果' }
+Write-Host "    单线程 $(Show $St) MIPS ($StAll, 抖动 $(Show $StJ)%)"
+Write-Host "    全线程 $(Show $Mt) MIPS ($MtAll, 抖动 $(Show $MtJ)%)   (Windows 无法读取 steal)"
+
+# ---------------------------------------------------------------- 磁盘测试
+$Rr = ''; $Rw = ''; $RrL = ''; $RwL = ''
+if (-not $NoDisk) {
+  $Ds = Join-Path $BinDir 'diskspd\amd64\diskspd.exe'
+  if ($Arch -eq 'ARM64') { $Ds = Join-Path $BinDir 'diskspd\arm64\diskspd.exe' }
+  if (-not (Test-Path $Ds)) {
+    Info '下载 Microsoft DiskSpd 2.3'
+    $zip = Join-Path $DataDir 'diskspd.zip'
+    if (Get-File $DiskSpdUrl $zip) {
+      Expand-Archive -Path $zip -DestinationPath (Join-Path $BinDir 'diskspd') -Force
+      Remove-Item $zip
+    } else { Warn '下载 DiskSpd 失败，跳过磁盘测试' }
+  }
+  $drive = (Get-Item $DataDir).PSDrive
+  if ((Test-Path $Ds) -and $drive.Free -lt 600MB) { Warn "磁盘剩余 $([Math]::Round($drive.Free/1MB))MB，跳过磁盘测试" }
+  elseif (Test-Path $Ds) {
+    $tf = Join-Path $DataDir 'diskspd.test'
+    function Invoke-Ds([int]$writePct) {
+      $xml = [xml](& $Ds "-c$DiskSize" -b4K "-d$DiskTime" -W2 -o32 -t1 -r "-w$writePct" -Sh -L -Rxml $tf 2>$null | Out-String)
+      $ts = $xml.Results.TimeSpan
+      $secs = [double]$ts.TestTimeSeconds
+      $cnt = 0
+      foreach ($t in @($ts.Thread | ForEach-Object { $_.Target })) { if ($writePct -eq 0) { $cnt += [double]$t.ReadCount } else { $cnt += [double]$t.WriteCount } }
+      $lat = if ($writePct -eq 0) { $ts.Latency.AverageReadMilliseconds } else { $ts.Latency.AverageWriteMilliseconds }
+      $iops = if ($secs -gt 0) { [Math]::Round($cnt / $secs) } else { '' }
+      $us = if ($lat) { [Math]::Round([double]$lat * 1000) } else { '' }
+      return @($iops, $us)
+    }
+    try {
+      Info "磁盘 4K 随机写 (QD32, ${DiskTime}s) ..."
+      $Rw, $RwL = Invoke-Ds 100
+      Info "磁盘 4K 随机读 (QD32, ${DiskTime}s) ..."
+      $Rr, $RrL = Invoke-Ds 0
+    } catch { Warn "磁盘测试出错: $($_.Exception.Message)" }
+    Remove-Item $tf -ErrorAction SilentlyContinue
+    Write-Host "    随机读 $(Show $Rr) IOPS ($(Show $RrL)us)   随机写 $(Show $Rw) IOPS ($(Show $RwL)us)"
+  }
+}
+
+# ---------------------------------------------------------------- Geekbench（可选）
+$GbS = ''; $GbM = ''; $GbUrl = ''
+if ($Gb) {
+  $gbDir = Join-Path $env:ProgramFiles 'Geekbench 6'
+  $findGb = {
+    foreach ($nm in @('geekbench_x86_64.exe', 'geekbench_aarch64.exe', 'geekbench6.exe')) {
+      $p = Join-Path $gbDir $nm
+      if (Test-Path $p) { return $p }
+    }
+    return $null
+  }
+  $gbExe = & $findGb
+  if (-not $gbExe) {
+    if (-not (Test-Admin)) { Warn '安装 Geekbench 需要管理员 PowerShell，跳过' }
+    else {
+      Info "下载 Geekbench $GbVer（约 300MB，只需一次）"
+      $setup = Join-Path $DataDir "Geekbench-$GbVer-WindowsSetup.exe"
+      if (Get-File "https://cdn.geekbench.com/Geekbench-$GbVer-WindowsSetup.exe" $setup) {
+        Start-Process -FilePath $setup -ArgumentList '/S' -Wait
+        Remove-Item $setup -ErrorAction SilentlyContinue
+        $gbExe = & $findGb
+      } else { Warn '下载 Geekbench 失败' }
+    }
+  }
+  if ($gbExe) {
+    Info "Geekbench 运行中（约 3~5 分钟，结束后自动上传）..."
+    $log = Join-Path $DataDir 'geekbench-last.log'
+    & $gbExe 2>&1 | Out-File -FilePath $log -Encoding utf8
+    $txt = Get-Content $log -Raw
+    if ($txt -match 'https://browser\.geekbench\.com/v6/cpu/\d+') { $GbUrl = $Matches[0] }
+    $claim = if ($txt -match 'https://browser\.geekbench\.com/v6/cpu/\d+/claim\?key=\w+') { $Matches[0] } else { '' }
+    if ($txt -match '(?i)single-core score\s+(\d+)') { $GbS = $Matches[1] }
+    if ($txt -match '(?i)multi-core score\s+(\d+)') { $GbM = $Matches[1] }
+    if ($GbUrl -and -not $GbS) {
+      # 结果页可能被 Cloudflare 拦，取不到就只留链接
+      try {
+        Start-Sleep 5
+        $page = (Invoke-WebRequest -Uri $GbUrl -UseBasicParsing -TimeoutSec 20).Content
+        $sc = [regex]::Matches($page, "class=['""]score['""]>(\d+)<")
+        if ($sc.Count -ge 2) { $GbS = $sc[0].Groups[1].Value; $GbM = $sc[1].Groups[1].Value }
+      } catch {}
+    }
+    if ($GbUrl) {
+      Add-Content -Path (Join-Path $DataDir 'geekbench-links.txt') -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm')  $GbUrl  single=$(Show $GbS) multi=$(Show $GbM)  claim=$(Show $claim)"
+      Write-Host "    Geekbench 单核 $(Show $GbS)  多核 $(Show $GbM)"
+      Write-Host "    结果: $GbUrl"
+      if ($claim) { Write-Host "    认领到自己账号（长期留证）: $claim" }
+      if (-not $GbS) { Warn '没能自动取到分数（结果页需浏览器访问），链接已存入 geekbench-links.txt' }
+    } else { Warn "Geekbench 没有返回结果链接，日志: $log" }
+  } elseif (Test-Admin) { Warn "没找到 Geekbench 命令行程序（$gbDir）" }
+}
+
+# ---------------------------------------------------------------- 记录并报告
+if (-not (Test-Path $Hist)) { Set-Content -Path $Hist -Value $Header -Encoding ascii }
+$line = @((Get-Date -Format 'yyyy-MM-dd HH:mm'), $HostName, $CpuModel, $Vcpu, $Toolset, $St, $Mt, $StJ, $MtJ, '', $Rr, $Rw, $RrL, $RwL, $GbS, $GbM, $GbUrl) -join ','
+Add-Content -Path $Hist -Value $line -Encoding ascii
+Show-Report
+Write-Host ''
+Write-Host "历史: $Hist   只看趋势: 加 -History   每天定点跑: 加 -Schedule 04:30" -ForegroundColor DarkGray
