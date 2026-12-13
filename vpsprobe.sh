@@ -17,7 +17,7 @@
 #   可选 : --gb 运行 Geekbench 6 并上传，留下第三方可查的结果链接（证据链）
 
 set -u
-VERSION="1.2.0"
+VERSION="1.2.1"
 SCRIPT_URL="${VPSPROBE_URL:-https://raw.githubusercontent.com/Openlife1024/vpsprobe/main/vpsprobe.sh}"
 
 # ---- 固定参数：方法恒定是趋势可比的前提。改了这些，旧历史就不可比了 ----

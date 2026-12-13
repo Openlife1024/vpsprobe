@@ -31,7 +31,7 @@ $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 
-$Version   = '1.2.0'
+$Version   = '1.2.1'
 $ScriptUrl = if ($env:VPSPROBE_URL) { $env:VPSPROBE_URL } else { 'https://raw.githubusercontent.com/Openlife1024/vpsprobe/main/vpsprobe.ps1' }
 
 # ---- 固定参数：方法恒定是趋势可比的前提。改了这些，旧历史就不可比了 ----
@@ -389,11 +389,14 @@ if (-not $NoDisk) {
 # ---------------------------------------------------------------- Geekbench（可选）
 $GbS = ''; $GbM = ''; $GbUrl = ''
 if ($Gb) {
-  $gbDir = Join-Path $env:ProgramFiles 'Geekbench 6'
+  # 安装程序是 32 位的，会装到 Program Files (x86)；geekbench6.exe 是命令行入口，会自动挑选 AVX2 / x86_64 版本
+  $gbDirs = @((Join-Path ${env:ProgramFiles(x86)} 'Geekbench 6'), (Join-Path $env:ProgramFiles 'Geekbench 6'))
   $findGb = {
-    foreach ($nm in @('geekbench_x86_64.exe', 'geekbench_aarch64.exe', 'geekbench6.exe')) {
-      $p = Join-Path $gbDir $nm
-      if (Test-Path $p) { return $p }
+    foreach ($d in $gbDirs) {
+      foreach ($nm in @('geekbench6.exe', 'geekbench_x86_64.exe', 'geekbench_aarch64.exe')) {
+        $p = Join-Path $d $nm
+        if (Test-Path $p) { return $p }
+      }
     }
     return $null
   }
@@ -435,7 +438,7 @@ if ($Gb) {
       if ($claim) { Write-Host "    认领到自己账号（长期留证）: $claim" }
       if (-not $GbS) { Warn '没能自动取到分数（结果页需浏览器访问），链接已存入 geekbench-links.txt' }
     } else { Warn "Geekbench 没有返回结果链接，日志: $log" }
-  } elseif (Test-Admin) { Warn "没找到 Geekbench 命令行程序（$gbDir）" }
+  } elseif (Test-Admin) { Warn "没找到 Geekbench 命令行程序（$($gbDirs -join ' / ')）" }
 }
 
 # ---------------------------------------------------------------- 记录并报告
