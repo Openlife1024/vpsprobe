@@ -12,9 +12,12 @@ https://github.com/Openlife1024/vpsprobe
   - CPU 每项连跑 3 次取中位数，并记录 3 次之间的抖动幅度
   - 趋势判定用「近期中位数 vs 基线中位数」，不拿单次结果下结论
   CPU  : 7-Zip 内置基准（单线程 / 全线程，MIPS），版本与参数固定
+  频率 : 7-Zip 实测的单线程 / 全线程有效频率（固定指令数 ÷ 真实用时，不读虚拟化平台报告的数值）
+  实得核数: 全线程测试中解压部分的 CPU 占用（标称 N 核，满载时实际用上了几核）
   内存 : 全线程顺序读/写带宽（内置 C# 代码，无需下载），每线程独立缓冲区（总计约 512MB），各 3 秒 x3 次
   磁盘 : Microsoft DiskSpd 4K 随机读/写，QD32，关闭缓存，各 15 秒
-  可选 : -Gb 运行 Geekbench 6 并上传，留下第三方可查的结果链接（证据链）
+  可选 : -Gb 运行 Geekbench 6 并上传，留下第三方可查的结果链接
+  定时 : -Schedule 4 每天分 4 个时段自动跑，看得到高峰期的表现；报告里给出「最差 10% vs 中位数」的稳定性
 #>
 param(
   [switch]$Gb,
@@ -31,7 +34,7 @@ $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 
-$Version   = '1.2.1'
+$Version   = '1.3.0'
 $ScriptUrl = if ($env:VPSPROBE_URL) { $env:VPSPROBE_URL } else { 'https://raw.githubusercontent.com/Openlife1024/vpsprobe/main/vpsprobe.ps1' }
 
 # ---- 固定参数：方法恒定是趋势可比的前提。改了这些，旧历史就不可比了 ----
@@ -45,12 +48,13 @@ $DiskTime   = 15
 $DiskSpdUrl = 'https://github.com/microsoft/diskspd/releases/download/v2.3/DiskSpd.ZIP'
 $MemTime    = 3            # 内存带宽每次秒数（读、写各 3 次取中位数）
 $Need       = 8            # 至少这么多次记录才开始做趋势判定（基线 5 次 + 近期 ≥3 次）
+$StabWin    = 28           # 稳定性统计用最近多少次（每天 4 次约等于一周）
 
 if (-not $DataDir) { $DataDir = if ($env:VPSPROBE_HOME) { $env:VPSPROBE_HOME } else { Join-Path $env:USERPROFILE '.vpsprobe' } }
 $Hist   = Join-Path $DataDir 'history.csv'
 $BinDir = Join-Path $DataDir 'bin'
 $TaskName = 'vpsprobe'
-$Header = 'ts,host,cpu_model,vcpu,toolset,st_mips,mt_mips,st_jit,mt_jit,steal_pct,rr_iops,rw_iops,rr_lat_us,rw_lat_us,gb_single,gb_multi,gb_url,mem_rd,mem_wr'
+$Header = 'ts,host,cpu_model,vcpu,toolset,st_mips,mt_mips,st_jit,mt_jit,steal_pct,rr_iops,rw_iops,rr_lat_us,rw_lat_us,gb_single,gb_multi,gb_url,mem_rd,mem_wr,f1_mhz,fn_mhz,mt_use'
 
 function Info($m) { Write-Host '==> ' -ForegroundColor Cyan -NoNewline; Write-Host $m }
 function Warn($m) { Write-Host '[!] ' -ForegroundColor Yellow -NoNewline; Write-Host $m }
@@ -70,7 +74,10 @@ vpsprobe $Version — VPS 性能体检 / 漂移监测（Windows）
   -Gb               额外运行 Geekbench $GbVer 并上传（约 +5 分钟，首次下载约 300MB，需管理员）
   -NoDisk           跳过磁盘测试
   -History          只显示历史趋势，不测试
-  -Schedule HH:MM   每天定点自动运行（需管理员，可与 -Gb/-NoDisk 组合）
+  -Schedule 计划    定时自动运行（需管理员，可与 -Gb/-NoDisk 组合）:
+                      4            每天 4 个时段，间隔 6 小时、起点随机（推荐）
+                      1|2|3|6      每天 N 个时段
+                      04:30        每天固定时间，多个用逗号: '03:10,15:10'
   -Unschedule       删除定时任务
   -DataDir 路径     数据目录（默认 $DataDir）
 "@ | Write-Host
@@ -87,7 +94,17 @@ if ($Unschedule) {
 }
 
 if ($Schedule) {
-  if ($Schedule -notmatch '^([01]?\d|2[0-3]):[0-5]\d$') { Fail '-Schedule 需要 HH:MM，例如 -Schedule 04:30' }
+  $times = @()
+  if ($Schedule -match '^[12346]$') {
+    # 每天 N 个时段，均匀间隔；起点随机，避免同一商家的多台机器总在同一时刻一起跑
+    $step = 24 / [int]$Schedule; $h = Get-Random -Maximum $step; $m0 = Get-Random -Maximum 60
+    for (; $h -lt 24; $h += $step) { $times += ('{0:D2}:{1:D2}' -f $h, $m0) }
+  } else {
+    foreach ($t in ($Schedule -split '[,\s]+' | Where-Object { $_ })) {
+      if ($t -notmatch '^([01]?\d|2[0-3]):[0-5]\d$') { Fail "-Schedule 格式不对: $t（例: -Schedule 4 每天 4 个时段；-Schedule 04:30；-Schedule '03:10,15:10'）" }
+      $times += $t
+    }
+  }
   if (-not (Test-Admin)) { Fail '设置定时任务需要管理员 PowerShell' }
   $target = Join-Path $DataDir 'vpsprobe.ps1'
   $text = $null
@@ -101,11 +118,12 @@ if ($Schedule) {
   if ($Gb) { $arg += ' -Gb' }
   if ($NoDisk) { $arg += ' -NoDisk' }
   $action  = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c powershell.exe $arg >> `"$(Join-Path $DataDir 'task.log')`" 2>&1"
-  $trigger = New-ScheduledTaskTrigger -Daily -At $Schedule
+  $trigger = @($times | ForEach-Object { New-ScheduledTaskTrigger -Daily -At $_ })
   $princ   = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
   $set     = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 1) -StartWhenAvailable
   Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $princ -Settings $set -Force | Out-Null
-  Info "已设置每天 $Schedule 自动运行（任务名 $TaskName），日志: $(Join-Path $DataDir 'task.log')"
+  Info "已设置每天 $($times -join '、') 自动运行（任务名 $TaskName），日志: $(Join-Path $DataDir 'task.log')"
+  if ($Gb -and $times.Count -gt 1) { Warn '每个时段都会跑 Geekbench（每次约 5 分钟）；只想偶尔跑可去掉 -Gb，需要时手动加' }
   Info "查看趋势: powershell -File `"$target`" -DataDir `"$DataDir`" -History"
   return
 }
@@ -117,6 +135,13 @@ function Get-Median($rows, $col) {
   if ($v.Count -eq 0) { return $null }
   if ($v.Count % 2) { return $v[($v.Count - 1) / 2] }
   return ($v[$v.Count / 2 - 1] + $v[$v.Count / 2]) / 2
+}
+function Format-Val($x) { if ((Test-Num $x) -and [Math]::Abs([double]$x) -ge 100) { return [Math]::Round([double]$x) } return $x }   # 大数取整显示
+function Get-Quantile($rows, $col, $q) {   # 最近邻秩分位数
+  $v = @($rows | ForEach-Object { $_.$col } | Where-Object { Test-Num $_ } | ForEach-Object { [double]$_ } | Sort-Object)
+  if ($v.Count -eq 0) { return $null }
+  $r = [Math]::Max(1, [Math]::Ceiling($q * $v.Count))
+  return $v[$r - 1]
 }
 function Show($x) { if ("$x" -eq '') { '-' } else { "$x" } }
 function Get-Pct($c, $b) { if ((Test-Num $c) -and (Test-Num $b) -and [double]$b -ne 0) { return ([double]$c - [double]$b) / [double]$b * 100 } return $null }
@@ -140,20 +165,22 @@ function Show-Report {
   $cur = $rows[$n - 1]
   Write-Host ''
   Write-Host "最近记录（$($cur.cpu_model)，$($cur.vcpu) vCPU）"
-  $fmt = '{0,-16} {1,7} {2,7} {3,5} {4,5} {5,6} {6,6} {7,6} {8,7} {9,7} {10,6} {11,6}'
-  Write-Host ($fmt -f 'time','ST','MT','Jit%','Eff%','Steal%','MemR','MemW','RndR','RndW','GB-S','GB-M') -ForegroundColor DarkGray
+  $fmt = '{0,-16} {1,6} {2,6} {3,5} {4,5} {5,6} {6,5} {7,5} {8,5} {9,6} {10,6} {11,7} {12,7}'
+  Write-Host ($fmt -f 'time','ST','MT','Jit%','Eff%','Steal%','F1','FN','Core','MemR','MemW','RndR','RndW') -ForegroundColor DarkGray
   for ($i = [Math]::Max(0, $n - 10); $i -lt $n; $i++) {
     $r = $rows[$i]
     $eff = '-'
     if ((Test-Num $r.st_mips) -and (Test-Num $r.mt_mips) -and [double]$r.st_mips -gt 0 -and [int]$r.vcpu -gt 0) {
       $eff = [Math]::Round([double]$r.mt_mips / ([double]$r.st_mips * [int]$r.vcpu) * 100)
     }
-    Write-Host ($fmt -f $r.ts, (Show $r.st_mips), (Show $r.mt_mips), (Show $r.mt_jit), $eff, (Show $r.steal_pct), (Show $r.mem_rd), (Show $r.mem_wr), (Show $r.rr_iops), (Show $r.rw_iops), (Show $r.gb_single), (Show $r.gb_multi)) -NoNewline
+    $core = if (Test-Num $r.mt_use) { '{0:0.0}' -f ([double]$r.mt_use / 100) } else { '-' }
+    Write-Host ($fmt -f $r.ts, (Show $r.st_mips), (Show $r.mt_mips), (Show $r.mt_jit), $eff, (Show $r.steal_pct), (Show $r.f1_mhz), (Show $r.fn_mhz), $core, (Show $r.mem_rd), (Show $r.mem_wr), (Show $r.rr_iops), (Show $r.rw_iops)) -NoNewline
     if ($i -gt 0 -and ($r.cpu_model -ne $rows[$i-1].cpu_model -or $r.vcpu -ne $rows[$i-1].vcpu)) { Write-Host ' <-CPU/核数变化' -ForegroundColor Yellow -NoNewline }
     if ($i -gt 0 -and $r.toolset -ne $rows[$i-1].toolset) { Write-Host ' <-测试方法变化' -ForegroundColor Yellow -NoNewline }
     Write-Host ''
   }
-  Write-Host 'ST/MT=7-Zip 单/全线程 MIPS（3 次中位数）  Jit=全线程 3 次的抖动幅度  Eff=MT/(ST×vCPU)  MemR/MemW=内存读写带宽 MiB/s  RndR/RndW=4K 随机读写 IOPS' -ForegroundColor DarkGray
+  Write-Host 'ST/MT=7-Zip 单/全线程 MIPS（3 次中位数）  Jit=全线程 3 次的抖动幅度  Eff=MT/(ST×vCPU)' -ForegroundColor DarkGray
+  Write-Host 'F1/FN=单线程/全线程实测频率 MHz  Core=全线程满载时实得核数  MemR/MemW=内存读写带宽 MiB/s  RndR/RndW=4K 随机读写 IOPS' -ForegroundColor DarkGray
 
   # 趋势只用与本次相同测试方法的记录，方法变了就重新建立基线
   $old = $n
@@ -163,6 +190,9 @@ function Show-Report {
   $metrics = @(
     @('st_mips',  '单线程CPU(7z MIPS)', 1, 8, 15),
     @('mt_mips',  '全线程CPU(7z MIPS)', 1, 8, 15),
+    @('f1_mhz',   '单线程实测频率(MHz)', 1, 5, 10),
+    @('fn_mhz',   '全线程实测频率(MHz)', 1, 5, 10),
+    @('mt_use',   '全线程CPU占用%(÷100=实得核数)', 1, 10, 20),
     @('mem_rd',   '内存读带宽(MiB/s)',  1, 12, 25),
     @('mem_wr',   '内存写带宽(MiB/s)',  1, 12, 25),
     @('rr_iops',  '4K随机读 IOPS',      1, 20, 40),
@@ -176,14 +206,14 @@ function Show-Report {
   if ($n -lt $Need) {
     Write-Host ''
     Write-Host "建立基线中（$n/$Need 次），暂不做趋势判定。" -NoNewline
-    if ($n -eq 1) { Write-Host '建议每天同一时间跑一次。'; return }
+    if ($n -eq 1) { Write-Host '建议用 -Schedule 4 每天分时段自动跑。'; return }
     Write-Host '下面是本次 vs 之前全部记录的中位数，仅供参考：'
     Write-Host ('{0,10} {1,10} {2,9}  {3}' -f 'now','prev-med','chg','metric') -ForegroundColor DarkGray
     $prev = $rows[0..($n - 2)]
     foreach ($m in $metrics) {
       $col = $m[0]; if (-not (Test-Num $cur.$col)) { continue }
       $b = Get-Median $prev $col; $p = Get-Pct $cur.$col $b
-      Write-Host ('{0,10} {1,10} ' -f $cur.$col, (Show $b)) -NoNewline
+      Write-Host ('{0,10} {1,10} ' -f $cur.$col, (Show (Format-Val $b))) -NoNewline
       Write-Pct $p (Get-Level $p $m[2] $m[3] $m[4])
       Write-Host "  $($m[1])"
     }
@@ -212,7 +242,7 @@ function Show-Report {
     $p = Get-Pct $r $b; $l = Get-Level $p $m[2] $m[3] $m[4]
     if ($l -eq 2) { $nAlert++ } elseif ($l -eq 1) { $nWarn++ } elseif ($l -eq -1) { $nUp++ }
     $q = Get-Pct $cur.$col $r; $lq = Get-Level $q $m[2] $m[3] $m[4]; if ($lq -eq 2) { $nSpike++ }
-    Write-Host ('{0,10} {1,10} ' -f $b, $r) -NoNewline
+    Write-Host ('{0,10} {1,10} ' -f (Format-Val $b), (Format-Val $r)) -NoNewline
     Write-Pct $p $l
     Write-Host (' {0,10} ' -f (Show $cur.$col)) -NoNewline
     Write-Pct $q ([int]($lq -gt 0))
@@ -221,6 +251,24 @@ function Show-Report {
   $bj = $null; $rj = $null; $w = Get-Window 'mt_jit'
   if ($w) { $bj = Get-Median $w.b 'mt_jit'; $rj = Get-Median $w.r 'mt_jit' }
   if ($null -ne $rj) { Write-Host ('{0,10} {1,10} {2,9} {3,10} {4,9}  {5}' -f (Show $bj), $rj, '', (Show $cur.mt_jit), '', '全线程抖动幅度%') }
+
+  # 稳定性：最近 $StabWin 个有效值里，最差 10% 的水平（越高越好的取 P10，延迟取 P90）和中位数差多少
+  Write-Host ''
+  Write-Host "稳定性：最近 $StabWin 次以内，最差 10% 的水平 vs 中位数"
+  Write-Host ('{0,10} {1,10} {2,9}  {3}' -f 'median','worst10%','gap','metric') -ForegroundColor DarkGray
+  $sBad = 0; $sWarn = 0
+  foreach ($m in $metrics) {
+    $col = $m[0]
+    $v = @($rows | Where-Object { Test-Num $_.$col }); $k = $v.Count
+    if ($k -lt $Need) { continue }
+    $win = @($v[([Math]::Max(0, $k - $StabWin))..($k - 1)])
+    $md = Get-Median $win $col; $wv = Get-Quantile $win $col ($(if ($m[2] -gt 0) { 0.1 } else { 0.9 }))
+    $p = Get-Pct $wv $md; $l = Get-Level $p $m[2] $m[3] $m[4]
+    if ($l -eq 2) { $sBad++ } elseif ($l -eq 1) { $sWarn++ }
+    Write-Host ('{0,10} {1,10} ' -f (Format-Val $md), (Format-Val $wv)) -NoNewline
+    Write-Pct $p ([Math]::Max(0, $l))
+    Write-Host "  $($m[1])"
+  }
   Write-Host ''
   if ($cur.cpu_model -ne $rows[$n - 2].cpu_model) { Write-Host '注意：CPU 型号与上次不同，可能被迁移到了另一台宿主机。' -ForegroundColor Yellow }
   if ($null -ne $rj -and $null -ne $bj -and $rj -gt 10 -and $rj -gt $bj * 2) { Write-Host ('注意：近期抖动幅度是基线的 {0:0.0} 倍，邻居争抢在加剧。' -f ($rj / [Math]::Max($bj, 1))) -ForegroundColor Yellow }
@@ -228,6 +276,9 @@ function Show-Report {
   elseif ($nWarn) { Write-Host '结论：近期相比基线有轻微下滑（黄色），继续观察。' -ForegroundColor Yellow }
   elseif ($nUp) { Write-Host '结论：近期相比基线有明显提升，可能是母鸡调载或迁移。' -ForegroundColor Green }
   else { Write-Host '结论：近期与基线一致，未见持续性漂移。' -ForegroundColor Green }
+  if ($sBad) { Write-Host '稳定性：有指标在最差 10% 的时段明显掉速（红色），高峰期表现不可靠。' -ForegroundColor Red }
+  elseif ($sWarn) { Write-Host '稳定性：高峰期有一定掉速（黄色）。' -ForegroundColor Yellow }
+  else { Write-Host '稳定性：各时段表现一致，高峰期也没有明显掉速。' -ForegroundColor Green }
   if ($nSpike) { Write-Host '另：本次结果明显低于近期水平，多半是一时的邻居高峰，单次不必在意。' -ForegroundColor DarkGray }
 }
 
@@ -245,7 +296,7 @@ $Arch = $env:PROCESSOR_ARCHITECTURE
 Write-Host ''
 Write-Host "vpsprobe $Version  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
 Write-Host "  CPU : $CpuModel  x$Vcpu vCPU   内存: $MemMB MB   平台: $($cs.Manufacturer) $($cs.Model)   系统: $([Environment]::OSVersion.VersionString)"
-Write-Host '  提示：为保证可比，请尽量每天同一时间运行；同一商家的多台机器不要同时跑。' -ForegroundColor DarkGray
+Write-Host '  提示：建议用 -Schedule 4 每天分时段自动跑，才看得到高峰期的表现；同一商家的多台机器不要同时跑。' -ForegroundColor DarkGray
 Write-Host ''
 
 # ---------------------------------------------------------------- 安装 7-Zip（固定版本）
@@ -268,11 +319,30 @@ if (-not (Test-Path $Sz)) {
 }
 
 # ---------------------------------------------------------------- CPU 测试
-function Invoke-SzBench([string]$mt) {
-  $out = & $Sz b $SzIter $SzDict $mt | Out-String
-  $line = ($out -split "`r?`n") | Where-Object { $_ -match '^Tot:' } | Select-Object -Last 1
-  if ($line) { return ($line.Trim() -split '\s+')[-1] }
-  return ''
+$SzX = New-Object System.Collections.ArrayList   # 每次 7z 基准顺带记下的 @(单线程实测频率, 全线程实测频率, 解压 CPU 占用%)
+function Invoke-SzBench([string]$mt) {   # 返回 Tot 评分
+  $f1 = 0; $fn = 0; $use = 0; $tot = ''
+  foreach ($l in ((& $Sz b $SzIter $SzDict $mt | Out-String) -split "`r?`n")) {
+    $t = @($l.Trim() -split '\s+')
+    if ($t.Count -ge 5 -and $t[1] -eq 'CPU' -and $t[2] -eq 'Freq') {
+      # 频率：7-Zip 跑固定条数的依赖指令、按真实时间计时，取每次读数中的最高值（被抢占的瞬间会偏低）
+      foreach ($x in $t[4..($t.Count - 1)]) {
+        if ($x -notmatch '^\d+$') { continue }
+        if ($t[0] -eq '1T' -and [int]$x -gt $f1) { $f1 = [int]$x }
+        if ($t[0] -eq "${Vcpu}T" -and [int]$x -gt $fn) { $fn = [int]$x }
+      }
+    }
+    elseif ($t[0] -eq 'Avr:' -and $t.Count -ge 9 -and $t[5] -eq '|') { $use = [int]$t[7] }   # 解压部分每线程独立满载，占用% ≈ 实得核数 x100
+    elseif ($t[0] -eq 'Tot:') { $tot = $t[-1] }
+  }
+  [void]$SzX.Add(@($f1, $fn, $use))
+  return $tot
+}
+function Get-SzxMed([int]$i) {
+  $v = @($SzX | ForEach-Object { $_[$i] } | Where-Object { $_ -gt 0 } | Sort-Object)
+  if ($v.Count -eq 0) { return '' }
+  if ($v.Count % 2) { return [int]$v[($v.Count - 1) / 2] }
+  return [int](($v[$v.Count / 2 - 1] + $v[$v.Count / 2]) / 2)
 }
 function Invoke-SzRounds([string]$mt) { return Invoke-Rounds { Invoke-SzBench $mt } }
 function Invoke-Rounds([scriptblock]$fn) {   # 重复 $SzRounds 次，返回 @(中位数, 抖动%, 各次结果)
@@ -292,13 +362,17 @@ $MemBlk = 8; while ($MemBlk * 2 * $Vcpu -le $MemBudget) { $MemBlk *= 2 }
 $Toolset = "7z${realVer}-${SzSub}x$SzRounds/diskspd4kqd32/mem${MemBlk}Mx$Vcpu"
 
 Info "CPU 单线程 x$SzRounds (7-Zip $realVer) ..."
-$St, $StJ, $StAll = Invoke-SzRounds '-mmt1'
+$SzX.Clear(); $St, $StJ, $StAll = Invoke-SzRounds '-mmt1'
+$F1 = Get-SzxMed 0
 Info "CPU 全线程 x$SzRounds ($Vcpu 线程) ..."
-$Mt, $MtJ, $MtAll = Invoke-SzRounds "-mmt$Vcpu"
+$SzX.Clear(); $Mt, $MtJ, $MtAll = Invoke-SzRounds "-mmt$Vcpu"
+$Fn = Get-SzxMed 1; $Use = Get-SzxMed 2
+$Cores = if ($Use) { '{0:0.0}' -f ($Use / 100) } else { '-' }
 if (-not $St) { Warn '单线程测试没有得到结果' }
 if (-not $Mt) { Warn '全线程测试没有得到结果' }
 Write-Host "    单线程 $(Show $St) MIPS ($StAll, 抖动 $(Show $StJ)%)"
 Write-Host "    全线程 $(Show $Mt) MIPS ($MtAll, 抖动 $(Show $MtJ)%)   (Windows 无法读取 steal)"
+Write-Host "    实测频率 单线程 $(Show $F1) MHz  全线程 $(Show $Fn) MHz   满载实得 $Cores / $Vcpu 核"
 
 # ---------------------------------------------------------------- 内存带宽
 $MemR = ''; $MemW = ''
@@ -445,8 +519,8 @@ if ($Gb) {
 if (-not (Test-Path $Hist)) { Set-Content -Path $Hist -Value $Header -Encoding ascii }
 $lines = @(Get-Content $Hist)
 if ($lines[0] -ne $Header) { $lines[0] = $Header; Set-Content -Path $Hist -Value $lines -Encoding ascii }   # 旧版表头补上新增的列
-$line = @((Get-Date -Format 'yyyy-MM-dd HH:mm'), $HostName, $CpuModel, $Vcpu, $Toolset, $St, $Mt, $StJ, $MtJ, '', $Rr, $Rw, $RrL, $RwL, $GbS, $GbM, $GbUrl, $MemR, $MemW) -join ','
+$line = @((Get-Date -Format 'yyyy-MM-dd HH:mm'), $HostName, $CpuModel, $Vcpu, $Toolset, $St, $Mt, $StJ, $MtJ, '', $Rr, $Rw, $RrL, $RwL, $GbS, $GbM, $GbUrl, $MemR, $MemW, $F1, $Fn, $Use) -join ','
 Add-Content -Path $Hist -Value $line -Encoding ascii
 Show-Report
 Write-Host ''
-Write-Host "历史: $Hist   只看趋势: 加 -History   每天定点跑: 加 -Schedule 04:30" -ForegroundColor DarkGray
+Write-Host "历史: $Hist   只看趋势: 加 -History   分时段定时跑: 加 -Schedule 4" -ForegroundColor DarkGray
